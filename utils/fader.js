@@ -53,6 +53,14 @@ const TAPER = [
 const POS_MAX = 1023;
 const SEND_INTERVAL_MS = 25; // throttle for both directions
 const ECHO_TOLERANCE_GAIN = 10; // 0.1 dB: ATEM echoing our own value back
+// The ATEM confirms gains late, so after a release values sent during the
+// drag still come back and looked like new moves: the fader drove away and
+// back (2026-11-29 live test: 8 of 51 releases, up to ~300 counts; echoes
+// seen up to ~0.8 s after a release on 2026-12-03). For RELEASE_ECHO_MS after
+// a release, ATEM values matching anything sent in the last SENT_MEMORY_MS
+// are ignored; any other value (e.g. ATEM Software Control) still moves it.
+const RELEASE_ECHO_MS = 1000;
+const SENT_MEMORY_MS = 2000;
 const SETTLE_TOLERANCE_POS = 8; // counts: fader stopped close enough to target
 const MOVE_TIMEOUT_MS = 1500; // firmware gives up after 1 s
 const RECONNECT_MS = 5000;
@@ -180,6 +188,9 @@ function createChannel(index, target) {
 
   let movedWhileTouched = false;
   let lastSentGain = null; // last gain we sent to the ATEM
+  let recentSent = []; // { gain, at } sent within SENT_MEMORY_MS
+  let releasedAt = 0; // when the hand let go after moving the fader
+  let releaseCheckTimer = null;
   let lastAtemGain = null; // last gain the ATEM reported
   let lastTargetPos = null; // last T<ch>:<n> we sent to the fader
   let moveStartedAt = 0;
@@ -197,6 +208,9 @@ function createChannel(index, target) {
   const sendGainToAtem = throttle((gain) => {
     if (!isAtemReady()) return;
     lastSentGain = gain;
+    const now = Date.now();
+    recentSent = recentSent.filter((s) => now - s.at < SENT_MEMORY_MS);
+    recentSent.push({ gain, at: now });
     target.setGain(gain).catch((err) => {
       console.error(`Fader ${index}: failed to set ATEM ${target.name} gain:`, err.message);
     });
@@ -255,22 +269,46 @@ function createChannel(index, target) {
     if (lastSentGain !== null && Math.abs(gain - lastSentGain) <= ECHO_TOLERANCE_GAIN) {
       return;
     }
+    // A late echo of a value sent during the drag, just after the release
+    if (isLateEcho(gain)) return;
     lastSentGain = null;
 
     if (status.touched) return; // the hand wins
     sendTargetToFader(gainToPosition(gain));
   }
 
+  function isLateEcho(gain) {
+    const now = Date.now();
+    if (now - releasedAt >= RELEASE_ECHO_MS) return false;
+    return recentSent.some(
+      (s) => now - s.at < SENT_MEMORY_MS && Math.abs(gain - s.gain) <= ECHO_TOLERANCE_GAIN
+    );
+  }
+
+  // After the echo window: if the ATEM settled somewhere other than the
+  // value we sent last, a real change was hidden among the echoes: follow it.
+  function checkAfterRelease() {
+    releaseCheckTimer = null;
+    if (status.touched || !isAtemReady() || lastSentGain === null) return;
+    const gain = atemGain();
+    if (Math.abs(gain - lastSentGain) > ECHO_TOLERANCE_GAIN) syncToAtem();
+  }
+
   function onTouch(touched) {
     status.touched = touched;
+    clearTimeout(releaseCheckTimer);
+    releaseCheckTimer = null;
     if (touched) {
       lastTargetPos = null;
       movedWhileTouched = false;
+      releasedAt = 0;
     } else if (movedWhileTouched && status.position !== null) {
       // The hand moved it: the fader wins, including over any ATEM
       // change that arrived while it was held
       sendGainToAtem(positionToGain(status.position));
       sendGainToAtem.flush();
+      releasedAt = Date.now();
+      releaseCheckTimer = setTimeout(checkAfterRelease, RELEASE_ECHO_MS);
     } else {
       // Only rested a hand on it: catch up with the ATEM
       syncToAtem();
@@ -280,6 +318,10 @@ function createChannel(index, target) {
   function reset() {
     status.touched = false;
     lastTargetPos = null;
+    clearTimeout(releaseCheckTimer);
+    releaseCheckTimer = null;
+    releasedAt = 0;
+    recentSent = [];
   }
 
   function onLevels(event) {
